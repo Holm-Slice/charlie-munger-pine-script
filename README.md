@@ -1,5 +1,7 @@
 Weekly EMA Value Zones (20 / 50 / 100 / 150 / 200)
 
+![BTC weekly chart](btc-weekly.png)
+
 A TradingView indicator (Pine Script v6) that plots the 20, 50, 100, 150 and 200-week EMAs as a red-to-green color map, so you can see at a glance whether price is in low-value or deep-value territory relative to its long-term trend.
 
 🔴 Red — price is stretched above its weekly EMAs (low purchase value)
