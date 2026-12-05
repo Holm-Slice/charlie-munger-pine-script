@@ -1,0 +1,210 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0
+// Weekly EMA Value Zones — 20 / 50 / 100 / 150 / 200 week EMAs
+// Color scale: RED = low purchase value (price stretched above EMAs)
+//              GREEN = deep purchase value (price at/below long-term EMAs)
+//
+// v2 additions:
+//   1. Alerts on CONFIRMED weekly closes (no mid-week wick false alarms)
+//   2. 200W trend: line fades when the 200W EMA is falling (value-trap warning)
+//   3. Reclaim markers: ▲ when a weekly close moves back above the 150W / 200W
+//   4. Stretch meter: % above the 200W, flagged past your threshold
+//   5. Minimal mode: 50W + 200W only, no fills
+
+//@version=6
+indicator("Weekly EMA Value Zones (20/50/100/150/200)", shorttitle = "W-EMA Zones", overlay = true, max_labels_count = 50)
+
+// ───────────────────────────── Inputs ─────────────────────────────
+grpLen   = "EMA Settings"
+tf       = input.timeframe("W", "EMA timeframe", group = grpLen, tooltip = "Timeframe the EMAs are calculated on. Default is Weekly.")
+src      = input.source(close, "Source", group = grpLen)
+len1     = input.int(20,  "EMA 1 length", minval = 1, group = grpLen)
+len2     = input.int(50,  "EMA 2 length", minval = 1, group = grpLen)
+len3     = input.int(100, "EMA 3 length", minval = 1, group = grpLen)
+len4     = input.int(150, "EMA 4 length", minval = 1, group = grpLen)
+len5     = input.int(200, "EMA 5 length", minval = 1, group = grpLen)
+slopeLen = input.int(4, "200W trend lookback (weeks)", minval = 1, group = grpLen, tooltip = "The 200W EMA counts as 'rising' if it is higher than it was this many weeks ago.")
+
+grpSig          = "Signals & Alerts"
+confirmedAlerts = input.bool(true, "Alerts on confirmed weekly close only", group = grpSig, tooltip = "ON: alerts fire only after a weekly candle closes (no mid-week false alarms). OFF: alerts fire on live price.")
+reclaimMode     = input.string("150W & 200W", "Reclaim markers (▲)", options = ["150W & 200W", "All EMAs", "Off"], group = grpSig, tooltip = "Marks weekly closes that move back ABOVE an EMA after closing below it.")
+stretchThresh   = input.float(100.0, "Stretched when price is X% above 200W", minval = 1, step = 5, group = grpSig, tooltip = "Tune per asset: crypto often 100%+, large-cap stocks/indices more like 30–50%.")
+showStretchMark = input.bool(true, "Mark weekly closes that become stretched (✕)", group = grpSig)
+
+grpCol = "Colors (red = low value → green = deep value)"
+cExt = input.color(#B71C1C, "Above ALL EMAs (extended)", group = grpCol)
+c1   = input.color(#FF1744, "EMA 1 (20W)",  group = grpCol)
+c2   = input.color(#FF9100, "EMA 2 (50W)",  group = grpCol)
+c3   = input.color(#FFEA00, "EMA 3 (100W)", group = grpCol)
+c4   = input.color(#76FF03, "EMA 4 (150W)", group = grpCol)
+c5   = input.color(#00C853, "EMA 5 (200W)", group = grpCol)
+
+grpDisp     = "Display"
+minimalMode = input.bool(false, "Minimal mode (50W + 200W only, no fills)", group = grpDisp)
+lineWidth   = input.int(2, "Line width", minval = 1, maxval = 5, group = grpDisp)
+showFill    = input.bool(true, "Gradient fill between EMAs", group = grpDisp)
+fillTransp  = input.int(85, "Fill transparency", minval = 0, maxval = 100, group = grpDisp)
+fadeTransp  = input.int(65, "200W fade when falling (transparency)", minval = 0, maxval = 100, group = grpDisp)
+showBg      = input.bool(false, "Tint background by value zone", group = grpDisp)
+bgTransp    = input.int(90, "Background transparency", minval = 0, maxval = 100, group = grpDisp)
+showLabels  = input.bool(true, "Show EMA labels at right edge", group = grpDisp)
+showTable   = input.bool(true, "Show value-zone table", group = grpDisp)
+tablePos    = input.string(position.top_right, "Table position", options = [position.top_right, position.bottom_right, position.top_left, position.bottom_left], group = grpDisp)
+
+// ─────────────────────────── Calculations ──────────────────────────
+// Returns weekly source, the 5 EMAs, and the 200W slope, shifted back `off` weekly bars.
+f_weekly(simple int off) =>
+    m1 = ta.ema(src, len1)
+    m2 = ta.ema(src, len2)
+    m3 = ta.ema(src, len3)
+    m4 = ta.ema(src, len4)
+    m5 = ta.ema(src, len5)
+    [src[off], m1[off], m2[off], m3[off], m4[off], m5[off], m5[off] - m5[off + slopeLen]]
+
+tid = syminfo.tickerid
+// LIVE values (update during the week) — used for lines, table and background.
+[wSrc, e1, e2, e3, e4, e5, eSlope] = request.security(tid, tf, f_weekly(0), lookahead = barmerge.lookahead_off)
+// CONFIRMED values (last completed weekly candle, non-repainting) — used for signals.
+[cC, cE1, cE2, cE3, cE4, cE5, cSlope] = request.security(tid, tf, f_weekly(1), lookahead = barmerge.lookahead_on)
+
+// Value zone = how many of the 5 EMAs price is BELOW (0 … 5).
+f_count(float p, float a, float b, float c, float d, float e) =>
+    (p < a ? 1 : 0) + (p < b ? 1 : 0) + (p < c ? 1 : 0) + (p < d ? 1 : 0) + (p < e ? 1 : 0)
+
+belowLive = f_count(close, e1, e2, e3, e4, e5)
+belowConf = f_count(cC, cE1, cE2, cE3, cE4, cE5)
+
+falling200 = cSlope < 0   // based on confirmed weekly data, so it doesn't flicker mid-week
+
+zoneColors = array.from(cExt, c1, c2, c3, c4, c5)
+zoneNames  = array.from("EXTENDED — Low Value", "Low Value", "Moderate Value", "Fair Value", "Good Value", "DEEP VALUE")
+zoneCol    = zoneColors.get(belowLive)
+zoneName   = belowLive == 5 and falling200 ? "DEEP VALUE — 200W falling, caution" : zoneNames.get(belowLive)
+
+stretchLive = (close - e5) / e5 * 100
+stretchConf = (cC - cE5) / cE5 * 100
+
+// ───────────────────────────── Plots ───────────────────────────────
+c5Line = falling200 ? color.new(c5, fadeTransp) : c5
+
+p1 = plot(minimalMode ? na : e1, "EMA 1 (20W)",  c1, lineWidth)
+p2 = plot(e2,                    "EMA 2 (50W)",  c2, lineWidth)
+p3 = plot(minimalMode ? na : e3, "EMA 3 (100W)", c3, lineWidth)
+p4 = plot(minimalMode ? na : e4, "EMA 4 (150W)", c4, lineWidth)
+p5 = plot(e5,                    "EMA 5 (200W)", c5Line, lineWidth)
+
+// Gradient fill between neighbouring EMAs (colors follow whichever line is on top).
+doFill = showFill and not minimalMode
+f_top(a, b, ca, cb) => doFill ? color.new(a >= b ? ca : cb, fillTransp) : na
+f_bot(a, b, ca, cb) => doFill ? color.new(a >= b ? cb : ca, fillTransp) : na
+
+fill(p1, p2, math.max(e1, e2), math.min(e1, e2), f_top(e1, e2, c1, c2), f_bot(e1, e2, c1, c2), "Fill 20/50")
+fill(p2, p3, math.max(e2, e3), math.min(e2, e3), f_top(e2, e3, c2, c3), f_bot(e2, e3, c2, c3), "Fill 50/100")
+fill(p3, p4, math.max(e3, e4), math.min(e3, e4), f_top(e3, e4, c3, c4), f_bot(e3, e4, c3, c4), "Fill 100/150")
+fill(p4, p5, math.max(e4, e5), math.min(e4, e5), f_top(e4, e5, c4, c5), f_bot(e4, e5, c4, c5), "Fill 150/200")
+
+bgcolor(showBg ? color.new(zoneCol, bgTransp) : na, title = "Value zone background")
+
+// ───────────────── Reclaim markers (confirmed weekly closes) ─────────────────
+showRc = reclaimMode != "Off"
+allRc  = reclaimMode == "All EMAs"
+
+rc1 = ta.crossover(cC, cE1)
+rc2 = ta.crossover(cC, cE2)
+rc3 = ta.crossover(cC, cE3)
+rc4 = ta.crossover(cC, cE4)
+rc5 = ta.crossover(cC, cE5)
+
+plotshape(showRc and allRc and not minimalMode and rc1, "Reclaim 20W",  shape.triangleup, location.belowbar, c1, text = "20W",  textcolor = c1, size = size.tiny)
+plotshape(showRc and allRc and rc2,                     "Reclaim 50W",  shape.triangleup, location.belowbar, c2, text = "50W",  textcolor = c2, size = size.tiny)
+plotshape(showRc and allRc and not minimalMode and rc3, "Reclaim 100W", shape.triangleup, location.belowbar, c3, text = "100W", textcolor = c3, size = size.tiny)
+plotshape(showRc and not minimalMode and rc4,           "Reclaim 150W", shape.triangleup, location.belowbar, c4, text = "150W", textcolor = c4, size = size.small)
+plotshape(showRc and rc5,                               "Reclaim 200W", shape.triangleup, location.belowbar, c5, text = "200W", textcolor = c5, size = size.small)
+
+// ──────────────── Stretch marker (confirmed weekly closes) ────────────────
+stretchedEvent = ta.crossover(stretchConf, stretchThresh)
+plotshape(showStretchMark and stretchedEvent, "Stretched vs 200W", shape.xcross, location.abovebar, cExt, text = "STRETCHED", textcolor = cExt, size = size.tiny)
+
+// ─────────────────────── Right-edge labels ─────────────────────────
+var array<label> lbls = array.new<label>()
+if showLabels and barstate.islast
+    for l in lbls
+        label.delete(l)
+    lbls.clear()
+    vals  = array.from(e1, e2, e3, e4, e5)
+    cols  = array.from(c1, c2, c3, c4, c5Line)
+    vis   = array.from(not minimalMode, true, not minimalMode, not minimalMode, true)
+    names = array.from(str.tostring(len1) + "W", str.tostring(len2) + "W", str.tostring(len3) + "W", str.tostring(len4) + "W", str.tostring(len5) + "W" + (falling200 ? " ▼" : " ▲"))
+    for i = 0 to 4
+        v = vals.get(i)
+        if vis.get(i) and not na(v)
+            lbls.push(label.new(bar_index + 3, v, names.get(i) + " " + str.tostring(v, format.mintick), style = label.style_label_left, color = color.new(cols.get(i), 75), textcolor = cols.get(i), size = size.small))
+
+// ───────────────────────────── Table ───────────────────────────────
+var table tbl = table.new(tablePos, 3, 10, bgcolor = color.new(#131722, 10), border_color = color.new(#787B86, 60), border_width = 1)
+
+f_row(int r, string name, float val, color col) =>
+    d = (close - val) / val * 100
+    table.cell(tbl, 0, r, name, text_color = #131722, bgcolor = col, text_size = size.small)
+    table.cell(tbl, 1, r, na(val) ? "n/a" : str.tostring(val, format.mintick), text_color = color.white, text_size = size.small)
+    // Above the EMA = red text (paying a premium); below = green text (discount)
+    table.cell(tbl, 2, r, na(val) ? "not enough history" : (d >= 0 ? "+" : "") + str.tostring(d, "0.00") + "%", text_color = d >= 0 ? #FF5252 : #69F0AE, text_size = size.small)
+    r + 1
+
+f_info(int r, string name, string mid, color midTxt, color midBg, string right) =>
+    table.cell(tbl, 0, r, name,  text_color = color.white, text_size = size.small)
+    table.cell(tbl, 1, r, mid,   text_color = midTxt, bgcolor = midBg, text_size = size.small)
+    table.cell(tbl, 2, r, right, text_color = color.new(color.white, 30), text_size = size.small)
+    r + 1
+
+if showTable and barstate.islast
+    int r = 0
+    table.cell(tbl, 0, r, "EMA",          text_color = color.white, text_size = size.small)
+    table.cell(tbl, 1, r, "Value",        text_color = color.white, text_size = size.small)
+    table.cell(tbl, 2, r, "Price vs EMA", text_color = color.white, text_size = size.small)
+    r += 1
+    if not minimalMode
+        r := f_row(r, str.tostring(len1) + "W", e1, c1)
+    r := f_row(r, str.tostring(len2) + "W", e2, c2)
+    if not minimalMode
+        r := f_row(r, str.tostring(len3) + "W", e3, c3)
+        r := f_row(r, str.tostring(len4) + "W", e4, c4)
+    r := f_row(r, str.tostring(len5) + "W", e5, c5)
+
+    trendTxt = na(cSlope) ? "n/a" : falling200 ? "Falling ▼" : "Rising ▲"
+    trendCol = na(cSlope) ? color.white : falling200 ? #FF5252 : #69F0AE
+    r := f_info(r, "200W trend", trendTxt, trendCol, na, str.tostring(slopeLen) + "-wk lookback")
+
+    isStretched = stretchLive >= stretchThresh
+    stretchTxt  = na(stretchLive) ? "n/a" : (stretchLive >= 0 ? "+" : "") + str.tostring(stretchLive, "0.0") + "% vs 200W"
+    r := f_info(r, "Stretch", stretchTxt, isStretched ? color.white : color.new(color.white, 20), isStretched ? cExt : na, isStretched ? "STRETCHED" : "limit " + str.tostring(stretchThresh, "0") + "%")
+
+    r := f_info(r, "Zone", zoneName, #131722, zoneCol, "below " + str.tostring(belowLive) + "/5")
+
+// ───────────────────────────── Alerts ──────────────────────────────
+// When "confirmed" is on, every alert below uses the last COMPLETED weekly candle.
+aC      = confirmedAlerts ? cC  : close
+aE1     = confirmedAlerts ? cE1 : e1
+aE2     = confirmedAlerts ? cE2 : e2
+aE3     = confirmedAlerts ? cE3 : e3
+aE4     = confirmedAlerts ? cE4 : e4
+aE5     = confirmedAlerts ? cE5 : e5
+aBelow  = confirmedAlerts ? belowConf : belowLive
+aStretch = confirmedAlerts ? stretchConf : stretchLive
+
+alertcondition(ta.crossunder(aC, aE1), "Price crossed below 20W EMA",  "{{ticker}} crossed below the 20-week EMA")
+alertcondition(ta.crossunder(aC, aE2), "Price crossed below 50W EMA",  "{{ticker}} crossed below the 50-week EMA")
+alertcondition(ta.crossunder(aC, aE3), "Price crossed below 100W EMA", "{{ticker}} crossed below the 100-week EMA")
+alertcondition(ta.crossunder(aC, aE4), "Price crossed below 150W EMA", "{{ticker}} crossed below the 150-week EMA")
+alertcondition(ta.crossunder(aC, aE5), "Price crossed below 200W EMA", "{{ticker}} crossed below the 200-week EMA — deep value territory")
+
+alertcondition(rc4, "Weekly close reclaimed 150W EMA", "{{ticker}} closed the week back ABOVE the 150-week EMA")
+alertcondition(rc5, "Weekly close reclaimed 200W EMA", "{{ticker}} closed the week back ABOVE the 200-week EMA")
+
+alertcondition(aBelow == 5 and aBelow[1] < 5, "Entered DEEP VALUE zone", "{{ticker}} is now below all 5 weekly EMAs (deep value)")
+alertcondition(aBelow == 0 and aBelow[1] > 0, "Entered EXTENDED zone",   "{{ticker}} is now above all 5 weekly EMAs (extended / low value)")
+alertcondition(aBelow != aBelow[1],           "Value zone changed",      "{{ticker}} moved into a new weekly-EMA value zone")
+
+alertcondition(ta.crossover(aStretch, stretchThresh), "Stretched above 200W", "{{ticker}} is now stretched above the 200-week EMA past your threshold")
+
+alertcondition(ta.crossunder(cSlope, 0), "200W EMA turned DOWN", "{{ticker}}: the 200-week EMA has started falling — deep-value signals less reliable")
+alertcondition(ta.crossover(cSlope, 0),  "200W EMA turned UP",   "{{ticker}}: the 200-week EMA has started rising again")
